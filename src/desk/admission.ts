@@ -17,7 +17,7 @@ export interface Cycle {
 export interface Decision {
   frame: number;
   key: number;
-  kind: Kind;
+  kind: Kind | 'unknown';
   action: 'retained' | 'duplicate' | 'withheld';
   reason: string;
 }

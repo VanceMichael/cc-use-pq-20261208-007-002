@@ -1,7 +1,12 @@
 import { InputError, LIMITS, Manifest, WireError } from '../model';
 import { archiveDigest, Scan, scanArchive } from '../wire/archive';
+import { SendList } from '../wire/sendlist';
 import { admit, emptyCycle } from './admission';
 import { addReceipt, getCycle, Journal, Receipt, storeCycle } from './journal';
+import { receiveSalvage, SalvageReceiveResult } from './salvage';
+
+// 打捞与值班核实能力同时从收件入口转出，便于调用方统一从 desk/import 引用。
+export * from './salvage';
 
 export type ReceiveResult =
   | { state: 'invalid'; digest: string; code: string; message: string }
@@ -20,9 +25,34 @@ function receiptFor(scan: Scan, now: Date, output: ReturnType<typeof admit>): Re
   };
 }
 
-export function receive(journal: Journal, bytes: Buffer, at = new Date()): ReceiveResult {
+export function receive(journal: Journal, bytes: Buffer, at?: Date): ReceiveResult;
+export function receive(journal: Journal, bytes: Buffer, list: Buffer | SendList): SalvageReceiveResult;
+export function receive(
+  journal: Journal,
+  bytes: Buffer,
+  at: Date | undefined,
+  list: Buffer | SendList,
+): SalvageReceiveResult;
+export function receive(
+  journal: Journal,
+  bytes: Buffer,
+  atOrList: Date | Buffer | SendList | undefined = new Date(),
+  maybeList?: Buffer | SendList,
+): ReceiveResult | SalvageReceiveResult {
+  let at: Date;
+  let list: Buffer | SendList | undefined;
+  if (atOrList instanceof Date) {
+    at = atOrList;
+    list = maybeList;
+  } else {
+    at = new Date();
+    list = atOrList ?? maybeList;
+  }
   if (bytes.length > LIMITS.archiveBytes) {
     throw new InputError('收件归档超过四兆字节');
+  }
+  if (list !== undefined) {
+    return receiveSalvage(journal, bytes, list, at);
   }
   let scan: Scan;
   try {
@@ -49,7 +79,8 @@ export function receive(journal: Journal, bytes: Buffer, at = new Date()): Recei
       storeCycle(ledger, result.next);
     }
     addReceipt(ledger, receipt);
-    return { changed: true, result: { state: receipt.state, receipt } };
+    const state: 'committed' | 'blocked' = receipt.state === 'blocked' ? 'blocked' : 'committed';
+    return { changed: true, result: { state, receipt } };
   });
 }
 

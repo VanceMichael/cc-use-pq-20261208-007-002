@@ -1,0 +1,36 @@
+// 别名入口：清单驱动打捞（recovery）能力的规范实现位于 ./archive 与 ./sendlist。
+// 保留此模块是为了让按“恢复/打捞”措辞编写的调用方有稳定的导入路径。
+export {
+  salvageArchive,
+  recoverArchive,
+  scanWithSendList,
+  scanWithFrameList,
+  scanArchive,
+  sendListFromArchive,
+  buildSendList,
+  buildFrameIndex,
+  encodeSendList,
+  encodeSendListJson,
+  parseSendList,
+  parseSendListJson,
+  normalizeSendList,
+  encodeFrameList,
+  encodeFrameListJson,
+  parseFrameList,
+  parseFrameListJson,
+  normalizeFrameList,
+  sendListDigest,
+  SEND_LIST_MAGIC,
+  SEND_LIST_VERSION,
+} from './archive';
+export type {
+  SalvageScan,
+  FrameDisposition,
+  IgnoredRange,
+  EmbeddedLookalike,
+  SendList,
+  SendListFrame,
+  Issue,
+  Scan,
+  LocatedEntry,
+} from './archive';

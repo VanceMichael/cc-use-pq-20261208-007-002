@@ -4,12 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { assertEntry, Footprint, integerIn, isIssuer, LIMITS, validDistrict } from '../model';
 import { Issue } from '../wire/archive';
 import { Cycle, Decision, entryID } from './admission';
+import type { SalvageBatch } from './salvage';
 
 export interface Receipt {
   digest: string;
   district: string;
   cycle: number;
-  state: 'committed' | 'blocked';
+  state: 'committed' | 'blocked' | 'salvaged';
   decisions: Decision[];
   issues: Issue[];
   footprint: Footprint;
@@ -21,15 +22,17 @@ export interface Ledger {
   sequence: number;
   cycles: Cycle[];
   receipts: Receipt[];
+  salvages: SalvageBatch[];
 }
 
 const LEDGER_BYTES = 24 * 1024 * 1024;
 const SNAPSHOTS = 36;
 const RECEIPTS = 512;
+const SALVAGES = 128;
 const DIGEST = /^[a-f0-9]{64}$/u;
 
 function blankLedger(): Ledger {
-  return { version: 1, sequence: 0, cycles: [], receipts: [] };
+  return { version: 1, sequence: 0, cycles: [], receipts: [], salvages: [] };
 }
 
 function assertStored(value: unknown): asserts value is Ledger {
@@ -62,12 +65,28 @@ function assertStored(value: unknown): asserts value is Ledger {
   for (const receipt of state.receipts) {
     if (!receipt || !DIGEST.test(receipt.digest) || receipts.has(receipt.digest)
         || !validDistrict(receipt.district) || !integerIn(receipt.cycle, 1, LIMITS.maxMinute)
-        || !['committed', 'blocked'].includes(receipt.state)
+        || !['committed', 'blocked', 'salvaged'].includes(receipt.state)
         || !Array.isArray(receipt.issues) || !Array.isArray(receipt.decisions)
         || !receipt.footprint || typeof receipt.receivedAt !== 'string') {
       throw new Error('台账接收回执无效');
     }
     receipts.add(receipt.digest);
+  }
+  if (!Array.isArray(state.salvages) || state.salvages.length > SALVAGES) {
+    throw new Error('台账打捞批次结构无效');
+  }
+  const batchIds = new Set<string>();
+  for (const batch of state.salvages) {
+    if (!batch || typeof batch.id !== 'string' || batchIds.has(batch.id)
+        || !DIGEST.test(batch.archiveDigest) || !DIGEST.test(batch.listDigest)
+        || !validDistrict(batch.district) || !integerIn(batch.cycle, 1, LIMITS.maxMinute)
+        || !isIssuer(batch.issuer)
+        || !['pending', 'verified', 'rejected'].includes(batch.status)
+        || !Array.isArray(batch.candidates) || !Array.isArray(batch.dispositions)
+        || !Array.isArray(batch.issues) || !Array.isArray(batch.protectedChanges)) {
+      throw new Error('台账打捞批次记录无效');
+    }
+    batchIds.add(batch.id);
   }
 }
 
@@ -84,8 +103,10 @@ function readLedger(path: string): Ledger {
       throw new Error('台账体积超出读取预算');
     }
     const value: unknown = JSON.parse(readFileSync(descriptor, 'utf8'));
+    const ledger = value as Partial<Ledger>;
+    if (ledger && !Array.isArray(ledger.salvages)) ledger.salvages = [];
     assertStored(value);
-    return value;
+    return value as Ledger;
   } finally {
     closeSync(descriptor);
   }
@@ -159,9 +180,11 @@ export interface Edit<T> {
 
 export class Journal {
   readonly path: string;
+  readonly directory: string;
 
   constructor(directory: string) {
-    this.path = join(resolve(directory), 'ice-desk.json');
+    this.directory = resolve(directory);
+    this.path = join(this.directory, 'ice-desk.json');
   }
 
   view(): Ledger {

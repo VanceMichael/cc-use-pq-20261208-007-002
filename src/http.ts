@@ -3,7 +3,15 @@ import { InputError, integerIn, isIssuer, LIMITS, validDistrict, WireError } fro
 import { Journal } from './desk/journal';
 import { briefing, exportCycle } from './desk/release';
 import { receive } from './desk/import';
-import { scanArchive } from './wire/archive';
+import {
+  getSalvageBatch,
+  loadSendListFile,
+  receiveSalvage,
+  saveSendListFile,
+  VerifyResult,
+  verifySalvage,
+} from './desk/salvage';
+import { salvageArchive, scanArchive } from './wire/archive';
 
 export interface DeskHTTPOptions {
   directory: string;
@@ -97,7 +105,7 @@ function receipts(url: URL, journal: Journal): Reply {
   if ((district !== null && !validDistrict(district)) || (digest !== null && !/^[0-9a-f]{64}$/u.test(digest))) {
     throw new HTTPError(400, '区段或归档指纹无效');
   }
-  if (state !== null && state !== 'committed' && state !== 'blocked') {
+  if (state !== null && state !== 'committed' && state !== 'blocked' && state !== 'salvaged') {
     throw new HTTPError(400, '回执状态无效');
   }
   const { offset, limit } = paging(url);
@@ -149,11 +157,136 @@ function views(req: IncomingMessage, url: URL, journal: Journal): Reply {
   throw new HTTPError(404, '没有此入口');
 }
 
+function salvageOutcomeReply(outcome: ReturnType<typeof receiveSalvage>): Reply {
+  if (outcome.state === 'invalid') return { status: 422, body: outcome };
+  if (outcome.state === 'duplicate') return { status: 200, body: outcome };
+  return { status: 201, body: outcome };
+}
+
+async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of req.iterator({ destroyOnReturn: false })) {
+    if (!Buffer.isBuffer(part)) throw new HTTPError(400, '核实请求需要二进制可解析的 JSON');
+    size += part.length;
+    if (size > 64 * 1024) {
+      req.resume();
+      throw new HTTPError(413, '核实请求体过大');
+    }
+    parts.push(part);
+  }
+  if (size === 0) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.concat(parts, size).toString('utf8'));
+  } catch {
+    throw new HTTPError(400, '核实请求需要 JSON 对象');
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new HTTPError(400, '核实请求需要 JSON 对象');
+  }
+  return value as Record<string, unknown>;
+}
+
+function salvageListRoute(url: URL, journal: Journal): Reply {
+  parameters(url, new Set(['district', 'status', 'offset', 'limit']));
+  const district = url.searchParams.get('district');
+  const status = url.searchParams.get('status');
+  if ((district !== null && !validDistrict(district))
+      || (status !== null && status !== 'pending' && status !== 'verified' && status !== 'rejected')) {
+    throw new HTTPError(400, '打捞批次过滤条件无效');
+  }
+  const { offset, limit } = paging(url);
+  const snapshot = journal.view();
+  const matching = (snapshot.salvages ?? []).filter(batch =>
+    (district === null || batch.district === district)
+    && (status === null || batch.status === status)).reverse();
+  const page = matching.slice(offset, offset + limit);
+  return {
+    status: 200,
+    body: {
+      sequence: snapshot.sequence,
+      total: matching.length,
+      nextOffset: offset + page.length < matching.length ? offset + page.length : null,
+      items: page,
+    },
+  };
+}
+
+async function salvageRoutes(req: IncomingMessage, url: URL, journal: Journal): Promise<Reply> {
+  const verifyMatch = /^\/salvages\/([A-Za-z0-9-]+)\/verify$/u.exec(url.pathname);
+  if (verifyMatch) {
+    requireMethod(req, 'POST');
+    const id = verifyMatch[1];
+    if (!getSalvageBatch(journal, id)) throw new HTTPError(404, '找不到指定的打捞批次');
+    const body = await readJsonObject(req);
+    let approve = true;
+    if (body.approve !== undefined) {
+      if (typeof body.approve !== 'boolean') throw new HTTPError(400, 'approve 必须是布尔值');
+      approve = body.approve;
+    }
+    const confirm = Array.isArray(body.confirm)
+      ? body.confirm.filter((item): item is string => typeof item === 'string')
+      : [];
+    const note = typeof body.note === 'string' ? body.note.slice(0, 500) : undefined;
+    const result: VerifyResult = verifySalvage(journal, id, { approve, confirm, note });
+    if (result.outcome === 'confirmation-required') {
+      return { status: 409, body: { message: '存在值班员尚未逐条核实的通告依据变化', ...result } };
+    }
+    return { status: 200, body: result };
+  }
+  const detailMatch = /^\/salvages\/([A-Za-z0-9-]+)$/u.exec(url.pathname);
+  if (detailMatch) {
+    requireMethod(req, 'GET');
+    const batch = getSalvageBatch(journal, detailMatch[1]);
+    if (!batch) throw new HTTPError(404, '找不到指定的打捞批次');
+    return { status: 200, body: batch };
+  }
+  requireMethod(req, 'GET');
+  if (url.pathname !== '/salvages') throw new HTTPError(404, '没有此入口');
+  return salvageListRoute(url, journal);
+}
+
 async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise<Reply> {
   requireMethod(req, 'POST');
-  parameters(url, new Set());
-  const bytes = await readBody(req);
+  if (url.pathname === '/send-list') {
+    parameters(url, new Set());
+    const bytes = await readBody(req);
+    const stored = saveSendListFile(journal.directory, bytes);
+    return { status: 201, body: { state: 'listed', ...stored } };
+  }
+  const listDigest = url.searchParams.get('list');
+  if (url.pathname === '/salvage') {
+    parameters(url, new Set(['list']));
+    if (!listDigest) throw new HTTPError(400, '打捞需要先用 /send-list 登记原发送清单指纹');
+    const bytes = await readBody(req);
+    const listBytes = loadSendListFile(journal.directory, listDigest);
+    return salvageOutcomeReply(receiveSalvage(journal, bytes, listBytes));
+  }
   if (url.pathname === '/inspect') {
+    parameters(url, new Set(['list']));
+    const bytes = await readBody(req);
+    if (listDigest) {
+      const listBytes = loadSendListFile(journal.directory, listDigest);
+      const report = salvageArchive(bytes, listBytes);
+      return {
+        status: 200,
+        body: {
+          mode: 'salvage',
+          manifest: report.manifest,
+          digest: report.digest,
+          footprint: report.footprint,
+          dispositions: report.dispositions,
+          skipped: report.skipped,
+          ignored: report.ignored,
+          lookalikes: report.lookalikes,
+          repairedFrames: report.repairedFrames,
+          entries: report.entries.map(item => ({
+            frame: item.frame, offset: item.offset, key: item.item.key, type: item.item.value.kind,
+          })),
+        },
+      };
+    }
     const scan = scanArchive(bytes);
     return {
       status: scan.issues.some(issue => issue.terminal) ? 422 : 200,
@@ -167,6 +300,12 @@ async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise
         })),
       },
     };
+  }
+  parameters(url, new Set(['list']));
+  const bytes = await readBody(req);
+  if (listDigest) {
+    const listBytes = loadSendListFile(journal.directory, listDigest);
+    return salvageOutcomeReply(receive(journal, bytes, undefined, listBytes));
   }
   const outcome = receive(journal, bytes);
   const invalid = outcome.state === 'invalid' || outcome.state === 'blocked';
@@ -207,7 +346,11 @@ export function createDeskServer(options: DeskHTTPOptions): Server {
   let uploads = 0;
   async function handle(request: IncomingMessage): Promise<Reply> {
     const url = new URL(request.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/archive' && url.pathname !== '/inspect') return views(request, url, journal);
+    if (url.pathname === '/salvages' || /^\/salvages\/[A-Za-z0-9-]+(?:\/verify)?$/u.test(url.pathname)) {
+      return salvageRoutes(request, url, journal);
+    }
+    const rawUploadPaths = new Set(['/archive', '/inspect', '/send-list', '/salvage']);
+    if (!rawUploadPaths.has(url.pathname)) return views(request, url, journal);
     validateEncoding(request);
     if (uploads >= maximum) {
       request.resume();
